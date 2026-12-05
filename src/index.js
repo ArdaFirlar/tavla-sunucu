@@ -14,6 +14,11 @@ const MAX_TOUR_PLAYERS = 256;
 const MAX_MSG = 64 * 1024;
 const MAX_LOG = 100000;
 const MAX_CHAT = 300;
+// Maç kaydı küçük parçalar halinde saklanır (tek büyük kayıt depolama sınırına takılmasın)
+const LOG_CHUNK = 200;
+// Silinen odaların kaydı hata incelemesi için bir süre saklanır (oyunda görünmez)
+const DELETED_TTL = 7 * 86400;
+const chunkKey = (id, i) => `log:${id}:${String(i).padStart(6, "0")}`;
 const EV_KINDS = new Set(["Commit", "Reveal", "Roll", "Moves", "Resign", "Next", "Rematch"]);
 const SEAT_KINDS = new Set(["Commit", "Reveal", "Roll", "Moves", "Resign"]);
 
@@ -71,9 +76,28 @@ export class Hub extends DurableObject {
       const all = await ctx.storage.list({ prefix: "room:" });
       for (const [k, r] of all) {
         // Turnuva odaları turnuvayla birlikte yaşar
+        if (r.deleted_at) {
+          if (now - r.deleted_at > DELETED_TTL) await this.deleteRoomStorage(r.id);
+          continue;
+        }
         const alive = r.tour ? this.tours.has(r.tour) : now - (r.active || 0) <= ROOM_TTL;
-        if (!alive) await ctx.storage.delete(k);
-        else this.rooms.set(r.id, r);
+        if (!alive) {
+          await this.deleteRoomStorage(r.id);
+          continue;
+        }
+        if (Array.isArray(r.log)) {
+          // Eski biçim (kayıt odanın içinde): parçalara taşı
+          r.chat = r.chat || [];
+          await this.writeAllChunks(r.id, r.log);
+          await ctx.storage.put("chat:" + r.id, r.chat);
+          await this.saveMeta(r);
+        } else {
+          const parts = await ctx.storage.list({ prefix: `log:${r.id}:` });
+          r.log = [];
+          for (const [, part] of parts) r.log.push(...part);
+          r.chat = (await ctx.storage.get("chat:" + r.id)) || [];
+        }
+        this.rooms.set(r.id, r);
       }
     });
     // Canlı tutma: uyuyan nesneyi uyandırmadan cevaplanır
@@ -148,8 +172,31 @@ export class Hub extends DurableObject {
     const r = this.rooms.get(room);
     if (r) this.broadcast(room, { t: "Presence", room: this.info(r, exclude) }, exclude);
   }
+  /** Odanın bilgileri (kayıt ve sohbet hariç) */
+  async saveMeta(r) {
+    const { log, chat, ...meta } = r;
+    await this.ctx.storage.put("room:" + r.id, meta);
+  }
+  /** Kaydın son parçası (yeni olay eklenince) */
+  async saveLogTail(r) {
+    const i = Math.floor((r.log.length - 1) / LOG_CHUNK);
+    await this.ctx.storage.put(chunkKey(r.id, i), r.log.slice(i * LOG_CHUNK, (i + 1) * LOG_CHUNK));
+  }
+  async writeAllChunks(id, log) {
+    for (let i = 0; i * LOG_CHUNK < log.length; i++) {
+      await this.ctx.storage.put(chunkKey(id, i), log.slice(i * LOG_CHUNK, (i + 1) * LOG_CHUNK));
+    }
+  }
+  async saveChat(r) {
+    await this.ctx.storage.put("chat:" + r.id, r.chat);
+  }
   async save(r) {
-    await this.ctx.storage.put("room:" + r.id, r);
+    await this.saveMeta(r);
+  }
+  async deleteRoomStorage(id) {
+    const parts = await this.ctx.storage.list({ prefix: `log:${id}:` });
+    const keys = [...parts.keys(), "room:" + id, "chat:" + id];
+    for (let i = 0; i < keys.length; i += 128) await this.ctx.storage.delete(keys.slice(i, i + 128));
   }
   leave(ws) {
     const a = this.att(ws);
@@ -454,7 +501,9 @@ export class Hub extends DurableObject {
           this.setAtt(w, x);
         }
         this.rooms.delete(r.id);
-        await this.ctx.storage.delete("room:" + r.id);
+        // Kayıt hemen silinmez: bir hafta "silindi" olarak saklanır, sonra temizlenir
+        r.deleted_at = nowSecs();
+        await this.saveMeta(r);
         return;
       }
       case "Act": {
@@ -467,10 +516,24 @@ export class Hub extends DurableObject {
         if (r.tour && ev.k === "Rematch") return;
         // Ortak zar adımları her koltuk için bir kez
         if ((ev.k === "Commit" || ev.k === "Reveal") && r.log.some((e) => e.k === ev.k && e.seat === ev.seat)) return;
+        // Önce kalıcı olarak kaydet, sonra herkese gönder: kaydedilemeyen olay kimseye gitmez,
+        // böylece odaya yeniden girenler her zaman herkesin gördüğü maçı görür.
         r.log.push(ev);
+        try {
+          await this.saveLogTail(r);
+        } catch (e) {
+          r.log.pop();
+          console.error("kayıt yazılamadı", r.id, r.log.length, String(e));
+          this.err(ws, "storage", "Sunucu hamleyi kaydedemedi, lütfen tekrar dene.");
+          return;
+        }
         r.active = nowSecs();
         this.broadcast(r.id, { t: "Ev", seq: r.log.length - 1, ev });
-        await this.save(r);
+        try {
+          await this.saveMeta(r);
+        } catch (e) {
+          console.error("oda bilgisi yazılamadı", r.id, String(e));
+        }
         return;
       }
       case "Chat": {
@@ -483,8 +546,12 @@ export class Hub extends DurableObject {
         r.chat.push(line);
         if (r.chat.length > MAX_CHAT) r.chat.splice(0, r.chat.length - MAX_CHAT);
         r.active = nowSecs();
+        try {
+          await this.saveChat(r);
+        } catch (e) {
+          console.error("sohbet yazılamadı", r.id, String(e));
+        }
         this.broadcast(r.id, { t: "Chat", line });
-        await this.save(r);
         return;
       }
       case "Status": {
@@ -627,7 +694,7 @@ export class Hub extends DurableObject {
           if (mt.room && this.rooms.has(mt.room)) {
             this.broadcast(mt.room, { t: "Error", code: "closed", msg: "Turnuva silindi." });
             this.rooms.delete(mt.room);
-            await this.ctx.storage.delete("room:" + mt.room);
+            await this.deleteRoomStorage(mt.room);
           }
         }
         for (const w of this.ctx.getWebSockets()) {

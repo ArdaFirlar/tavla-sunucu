@@ -9,3 +9,7 @@ class_name = "Hub"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Hub"]
+
+# Sunucu günlükleri Cloudflare panelinde görünsün (hata incelemesi için)
+[observability]
+enabled = true
